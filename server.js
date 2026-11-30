@@ -43,13 +43,23 @@ const ROOM_MAX_LEN = 40;
 // Ölüm sahnesi: animasyon bitmeden sonraki aşama başlamaz (vasiyet varsa okumak için biraz daha)
 const DEATH_SCENE_MS = 9 * TICK_MS;
 const DEATH_WILL_EXTRA_MS = 4 * TICK_MS;
-const DEATH_SOUND_COUNT = 5; // frontend/src/deathSounds.js içindeki çığlık sayısıyla aynı
+const DEATH_SOUND_COUNT = 9; // frontend/public/sounds/olum-1..9.mp3 (deathSounds.js ile aynı sayı)
 // Vampir değişimi açıksa oyunun bu olasılıkla bir gecesinde vampirlik başka birine geçer
 const VAMPIRE_SWAP_CHANCE = process.env.SWAP_CHANCE !== undefined && Number.isFinite(Number(process.env.SWAP_CHANCE)) ? Number(process.env.SWAP_CHANCE) : 0.65;
 // Puan defteri imzası: sunucu yeniden başlasa da oyuncuların sakladığı imzalı defterle puanlar geri gelir
 const SCORE_SECRET = process.env.SCORE_SECRET || 'vampir-koylu-puan-defteri-2026';
 const SNAPSHOT_MAX_AGE_MS = 12 * 3600 * 1000;
 const SNAPSHOT_MAX_LEN = 60000;
+// Giriş izni: OWNER_KEY (sahip şifresi) tanımlıysa siteye sadece sahibin onayladığı cihazlar girebilir.
+// Tanımlı değilse kapı kapalıdır ve herkes eskisi gibi girer.
+const OWNER_KEY = process.env.OWNER_KEY || '';
+const ACCESS_ENABLED = OWNER_KEY.length > 0;
+const OWNER_TOKEN_DAYS = 180;                // sahibin izni kalıcıdır (sahip şifresi değişene kadar)
+const PLAYER_ACCESS_HOURS = 24;              // misafir izni oda kapanana ya da sunucu uyuyana kadar; en fazla 24 saat
+// Sunucu her açılışta yeni bir kimlik alır: uyuyup yeniden açılınca eski misafir izinleri geçersiz olur
+const BOOT_ID = crypto.randomUUID();
+const OWNER_LOGIN_LIMIT = 8;                 // 15 dakikada bir adresten en fazla bu kadar sahip şifresi denemesi
+const ACCESS_PENDING_PER_IP = 5;             // bir adresten aynı anda en fazla bu kadar bekleyen istek
 
 // Vampirin seçebileceği hazır öldürme şekilleri (arayüzde her birinin animasyonu var)
 const KILL_METHODS = {
@@ -264,9 +274,79 @@ function createRoom(roomId, adminId) {
     swapPlan: null,
     vampireLog: [],
     deathGapMs: 0,
+    grantLog: new Set(), // bu odaya giren misafirlerin izinleri (oda kapanınca geçersiz olur)
     chat: { all: [], vampire: [], dead: [] },
     settings: { ...DEFAULT_SETTINGS },
   };
+}
+
+// ---------------------------------------------------------------------------
+// Giriş izni (sahip onayı)
+// ---------------------------------------------------------------------------
+// İzin, sunucunun imzaladığı bir anahtardır (sunucu yeniden başlasa da geçerli kalır). Sahip şifresi
+// değiştirilirse tüm izinler (sahibinki dahil) geçersiz olur: herkes yeniden izin ister.
+const ACCESS_SECRET = ACCESS_ENABLED ? crypto.createHmac('sha256', OWNER_KEY).update('vampir-koylu-erisim').digest() : null;
+const accessRequests = new Map(); // id → { id, name, socketId, ip, device, at }
+const ownerAttempts = new Map(); // ip → [zamanlar]
+
+// Misafir izni, girdiği oda açık kaldığı sürece geçerlidir: herkes çıkıp oda kapanınca "kullanıldı" sayılır (g = izin kimliği)
+const usedGrants = new Map(); // izin kimliği → kullanıldığı zaman
+
+function makeAccessToken(role, name, device) {
+  const data = { r: role, n: name, d: device || '', t: Date.now() };
+  if (role === 'player') {
+    data.g = crypto.randomUUID();
+    data.b = BOOT_ID;
+  }
+  const payload = Buffer.from(JSON.stringify(data)).toString('base64url');
+  const sig = crypto.createHmac('sha256', ACCESS_SECRET).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function readAccessToken(token) {
+  if (!ACCESS_ENABLED) return { r: 'open' };
+  if (typeof token !== 'string' || token.length > 800) return null;
+  const [payload, sig] = token.split('.');
+  if (!payload || !sig) return null;
+  const expected = Buffer.from(crypto.createHmac('sha256', ACCESS_SECRET).update(payload).digest('base64url'));
+  const given = Buffer.from(sig);
+  if (expected.length !== given.length || !crypto.timingSafeEqual(expected, given)) return null;
+  try {
+    const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    if (!['owner', 'player'].includes(data.r)) return null;
+    const maxAge = data.r === 'owner' ? OWNER_TOKEN_DAYS * 86400000 : PLAYER_ACCESS_HOURS * 3600000;
+    if (Date.now() - data.t > maxAge) return null;
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+const isGrantUsed = (data) => !!data && data.r === 'player' && (data.b !== BOOT_ID || usedGrants.has(data.g));
+const ACCESS_EXPIRED_MSG = 'Oda kapandı. Yeniden oynamak için oyunun sahibinden izin iste.';
+
+// Oda kapanınca (herkes çıkınca) o odaya girmiş misafirlerin izni kullanılmış sayılır
+function markGrantsUsed(room) {
+  const now = Date.now();
+  Object.values(room.players).forEach((p) => { if (p.accessGrant) room.grantLog.add(p.accessGrant); });
+  room.grantLog.forEach((g) => usedGrants.set(g, now));
+  usedGrants.forEach((at, g) => { if (now - at > PLAYER_ACCESS_HOURS * 3600000) usedGrants.delete(g); });
+}
+
+const clientIp = (socket) => String(socket.handshake.headers['x-forwarded-for'] || socket.handshake.address || '').split(',')[0].trim();
+const publicAccessRequests = () => [...accessRequests.values()].map(({ id, name, at }) => ({ id, name, at }));
+const emitAccessRequests = () => io.to('owners').emit('access-requests', publicAccessRequests());
+
+function becomeOwner(socket) {
+  socket.data.owner = true;
+  socket.join('owners');
+  socket.emit('access-requests', publicAccessRequests());
+}
+
+function dropAccessRequest(socket) {
+  const id = socket.data.accessRequestId;
+  socket.data.accessRequestId = null;
+  if (id && accessRequests.delete(id)) emitAccessRequests();
 }
 
 // ---------------------------------------------------------------------------
@@ -293,6 +373,9 @@ function publicPlayers(room) {
       deathCause: p.isDead && room.state !== 'lobby' && p.role !== 'spectator' ? (p.deathCause || null) : null,
       deathRound: p.isDead && room.state !== 'lobby' ? (p.deathRound || null) : null,
       stats: statsOf(room, p.userName),
+      // Lobiye dönünce son oyundaki rolü kartında görünür (yeni oyun başlayınca silinir)
+      lastRole: room.state === 'lobby' ? (p.lastRole || null) : null,
+      lastWasVampire: room.state === 'lobby' && !!p.lastWasVampire,
     };
   });
   return result;
@@ -780,6 +863,8 @@ function endPhase(room) {
     case 'revote':
       return resolveDay(room);
     case 'defense':
+      // Sanık savunma sırasında oyunu terk ettiyse karar oylaması yapılmaz
+      if (room.trial?.accused && !isAlive(room.players[room.trial.accused])) return resolveVerdict(room);
       return goTo(room, 'verdict');
     case 'verdict':
       return resolveVerdict(room);
@@ -989,21 +1074,30 @@ function resolveVerdict(room) {
   const innocent = values.length - guilty;
   const verdicts = Object.entries(room.actions.verdict);
   // Sanık ancak "Bırakılsın" diyenler çoğunluktaysa kurtulur. Kimse oy vermezse ya da oylar eşitse asılır.
-  const executed = !!accused && guilty >= innocent && isAlive(room.players[accused]);
+  const accusedLeft = !!accused && !isAlive(room.players[accused]);
+  const executed = !!accused && !accusedLeft && guilty >= innocent;
   room.currentRoundData.trial = {
     accused: nameOf(room, accused),
     guilty,
     innocent,
     executed,
+    left: accusedLeft,
     noVotes: values.length === 0,
     guiltyVoters: verdicts.filter(([, v]) => v).map(([id]) => nameOf(room, id)),
     innocentVoters: verdicts.filter(([, v]) => !v).map(([id]) => nameOf(room, id)),
   };
   room.trial = null;
   // Karar sonucu herkese sayılarıyla duyurulur (kaç kişi asılsın / bırakılsın dedi)
-  io.to(room.id).emit('verdict-result', { accusedId: accused, name: nameOf(room, accused), guilty, innocent, executed, noVotes: values.length === 0 });
+  io.to(room.id).emit('verdict-result', { accusedId: accused, name: nameOf(room, accused), guilty, innocent, executed, left: accusedLeft, noVotes: values.length === 0 });
   if (executed) return executePlayer(room, accused);
-  pushHistory(room, { round: room.round, phase: 'day', event: `${nameOf(room, accused)} savunmasını yaptı ve halk onu bıraktı (${guilty} asılsın / ${innocent} bırakılsın).`, flavor: '' });
+  pushHistory(room, {
+    round: room.round,
+    phase: 'day',
+    event: accusedLeft
+      ? `${nameOf(room, accused)} yargılanırken oyunu terk etti.`
+      : `${nameOf(room, accused)} savunmasını yaptı ve halk onu bıraktı (${guilty} asılsın / ${innocent} bırakılsın).`,
+    flavor: '',
+  });
   endRound(room);
   return afterDeaths(room, 'night');
 }
@@ -1247,6 +1341,7 @@ function deleteRoom(room) {
   if (room.verdictTimer) clearTimeout(room.verdictTimer);
   if (room.roomInfoTimer) clearTimeout(room.roomInfoTimer);
   Object.values(room.players).forEach((p) => p.disconnectTimer && clearTimeout(p.disconnectTimer));
+  markGrantsUsed(room);
   delete rooms[room.id];
 }
 
@@ -1307,9 +1402,16 @@ function handleAbandon(roomId, pid) {
       delete room.actions.verdict[pid];
       if (room.currentRoundData) room.currentRoundData.left.push(p.userName);
       killPlayer(room, pid, 'left', 'Oyunu terk etti');
-      if (room.hunter && room.hunter.pid === pid && !room.paused) shortenTimer(room, 1);
       const winner = checkWinner(room);
-      if (winner) finishGame(room, winner);
+      if (winner) {
+        finishGame(room, winner);
+      } else if (room.phaseOpen && !room.paused) {
+        const leftAccused = room.trial?.accused === pid && ['defense', 'verdict'].includes(room.phase);
+        const leftHunter = room.hunter && room.hunter.pid === pid;
+        // Avcı ya da sanık çıktıysa aşama hemen biter; kalanların hepsi eylemini yaptıysa beklenmez
+        if (leftHunter || leftAccused) shortenTimer(room, 1);
+        else if (readyToAdvance(room)) autoAdvance(room);
+      }
     }
   } else {
     delete room.players[pid];
@@ -1334,6 +1436,7 @@ function joinAsPlayer(socket, room, pid, player) {
   // Seçtiği avatar başkasındaysa boştaki bir avatar verilir
   const requested = player.avatar;
   player.avatar = freeAvatar(room, requested, pid);
+  if (player.accessGrant) room.grantLog.add(player.accessGrant);
   room.players[pid] = player;
   socket.emit('join-accepted', { playerId: pid, token: player.token, roomId: room.id, userName: player.userName, avatar: player.avatar, avatarChanged: player.avatar !== requested });
 }
@@ -1437,8 +1540,92 @@ io.on('connection', (socket) => {
   };
   const reject = (msg) => socket.emit('join-rejected', msg);
 
+  // ---- Giriş izni ----
+  // Açılışta: kapı açık mı, bu cihazın izni geçerli mi?
+  socket.on('access-hello', (payload) => {
+    if (!ACCESS_ENABLED) {
+      socket.emit('access-status', { enabled: false, ok: true });
+      return;
+    }
+    const data = readAccessToken(payload?.token);
+    if (!data || isGrantUsed(data)) {
+      socket.emit('access-status', { enabled: true, ok: false, expired: isGrantUsed(data) });
+      return;
+    }
+    if (data.r === 'owner') becomeOwner(socket);
+    socket.emit('access-status', { enabled: true, ok: true, role: data.r, name: data.n });
+  });
+
+  // Yeni gelen kişi izin ister; istek çevrimiçi olan sahip cihazlarına gider
+  socket.on('access-request', (payload) => {
+    if (!ACCESS_ENABLED) return;
+    const name = cleanText(payload?.name, NAME_MAX_LEN);
+    if (!name) {
+      socket.emit('access-error', 'İzin istemek için adını yaz.');
+      return;
+    }
+    const ip = clientIp(socket);
+    dropAccessRequest(socket);
+    if ([...accessRequests.values()].filter((r) => r.ip === ip).length >= ACCESS_PENDING_PER_IP) {
+      socket.emit('access-error', 'Bu ağdan çok fazla bekleyen istek var; biraz sonra tekrar dene.');
+      return;
+    }
+    const id = crypto.randomUUID();
+    accessRequests.set(id, { id, name, socketId: socket.id, ip, device: cleanText(payload?.device, 64), at: Date.now() });
+    socket.data.accessRequestId = id;
+    socket.emit('access-pending', { ownersOnline: (io.sockets.adapter.rooms.get('owners')?.size || 0) > 0 });
+    emitAccessRequests();
+    console.log(`[Erişim] ${name} izin istedi`);
+  });
+
+  socket.on('access-cancel', () => dropAccessRequest(socket));
+
+  // Sahip isteği onaylar ya da reddeder
+  socket.on('access-decide', (payload) => {
+    if (!ACCESS_ENABLED || !socket.data.owner) return;
+    const req = accessRequests.get(payload?.id);
+    if (!req) return;
+    accessRequests.delete(req.id);
+    const target = io.sockets.sockets.get(req.socketId);
+    if (target) {
+      target.data.accessRequestId = null;
+      if (payload.approve) {
+        target.emit('access-granted', { token: makeAccessToken('player', req.name, req.device), role: 'player', name: req.name });
+      } else {
+        target.emit('access-denied', 'Oyunun sahibi giriş isteğini reddetti.');
+      }
+    }
+    emitAccessRequests();
+    console.log(`[Erişim] ${req.name} ${payload.approve ? 'onaylandı' : 'reddedildi'}`);
+  });
+
+  // Sahip, kendi cihazını sahip şifresiyle bir kez tanıtır
+  socket.on('owner-login', (payload) => {
+    if (!ACCESS_ENABLED) return;
+    const ip = clientIp(socket);
+    const now = Date.now();
+    const attempts = (ownerAttempts.get(ip) || []).filter((t) => now - t < 15 * 60 * 1000);
+    if (attempts.length >= OWNER_LOGIN_LIMIT) {
+      socket.emit('access-error', 'Çok fazla yanlış deneme yapıldı; 15 dakika sonra tekrar dene.');
+      return;
+    }
+    const given = crypto.createHash('sha256').update(String(payload?.key || '')).digest();
+    const expected = crypto.createHash('sha256').update(OWNER_KEY).digest();
+    if (!crypto.timingSafeEqual(given, expected)) {
+      attempts.push(now);
+      ownerAttempts.set(ip, attempts);
+      socket.emit('access-error', 'Sahip şifresi yanlış.');
+      return;
+    }
+    ownerAttempts.delete(ip);
+    dropAccessRequest(socket);
+    becomeOwner(socket);
+    socket.emit('access-granted', { token: makeAccessToken('owner', 'Sahip', cleanText(payload?.device, 64)), role: 'owner', name: 'Sahip' });
+    console.log('[Erişim] sahip cihazı tanıtıldı');
+  });
+
   // Var olan bir koltuğa bu soketle oturur (sayfa yenileme, bağlantı kopması ya da başka cihazdan aynı isimle dönüş)
-  const resumeSeat = (room, seatId, peerId, { takeover = false } = {}) => {
+  const resumeSeat = (room, seatId, peerId, { takeover = false, access = null } = {}) => {
     let pid = seatId;
     if (peerId !== pid) {
       if (room.players[peerId]) return reject('Bağlantı kurulurken bir çakışma oldu. Sayfayı yenileyip tekrar dene.');
@@ -1455,6 +1642,11 @@ io.on('connection', (socket) => {
     }
     // Başka cihazdan devralınca eski cihazın anahtarı geçersiz olur
     if (takeover) p.token = crypto.randomUUID();
+    if (access?.r === 'player') {
+      p.accessGrant = access.g;
+      room.grantLog.add(access.g);
+    }
+    else if (access?.r === 'owner') p.accessGrant = null;
     p.socketId = socket.id;
     p.connected = true;
     socket.join(room.id);
@@ -1471,7 +1663,7 @@ io.on('connection', (socket) => {
     return undefined;
   };
 
-  socket.on('join-room', (rawRoomId, rawPeerId, rawName, _ignoredScore, rawToken, rawAvatar, rawSnapshot) => {
+  socket.on('join-room', (rawRoomId, rawPeerId, rawName, _ignoredScore, rawToken, rawAvatar, rawSnapshot, rawAccess) => {
     const avatar = clampInt(rawAvatar, 1, AVATAR_COUNT, 1 + Math.floor(Math.random() * AVATAR_COUNT));
     if (socket.data.roomId || socket.data.pendingRoom) return;
     const roomId = cleanText(rawRoomId, ROOM_MAX_LEN).toLocaleLowerCase('tr');
@@ -1479,6 +1671,17 @@ io.on('connection', (socket) => {
     const userName = cleanText(rawName, NAME_MAX_LEN);
     const token = typeof rawToken === 'string' ? rawToken.slice(0, 64) : '';
     if (!roomId || !peerId || !userName) return reject('Oyuncu adı ve oda kodu boş olamaz.');
+    // Giriş izni olmayan cihaz odaya giremez; misafirin tek oyunluk izni kullanıldıysa yeniden izin ister
+    const access = readAccessToken(rawAccess);
+    if (!access) {
+      socket.emit('access-revoked');
+      return reject('Bu oyuna girmek için oyunun sahibinden izin alman gerekiyor.');
+    }
+    const grantUsed = isGrantUsed(access);
+    const expired = () => {
+      socket.emit('access-expired', ACCESS_EXPIRED_MSG);
+      return reject(ACCESS_EXPIRED_MSG);
+    };
 
     let room = rooms[roomId];
     // Sunucu yeniden başladıysa ya da oda kapanıp yeniden açıldıysa oyuncunun sakladığı imzalı puan defteri geri yüklenir
@@ -1487,10 +1690,11 @@ io.on('connection', (socket) => {
     // 1) Oturum anahtarıyla geri dönüş (sayfa yenileme, bağlantı kopması)
     if (room && token) {
       const found = entries(room).find(([, p]) => p.token === token);
-      if (found) return resumeSeat(room, found[0], peerId);
+      if (found) return grantUsed ? expired() : resumeSeat(room, found[0], peerId, { access });
     }
 
     // 2) Yeni giriş
+    if (grantUsed) return expired();
     if (room) {
       if (room.players[peerId]) return reject('Bağlantı kurulurken bir çakışma oldu. Sayfayı yenileyip tekrar dene.');
       // Oyunu terk etmiş / odadan çıkarılmış oyuncunun adı yeniden kullanılabilir
@@ -1498,7 +1702,7 @@ io.on('connection', (socket) => {
       if (sameNamed) {
         // Bağlantısı kopmuş oyuncunun koltuğu aynı isimle başka bir cihazdan/tarayıcıdan devralınabilir
         // (telefonun şarjı bitti, bilgisayardan devam ediyor gibi): rolü, puanı, durumu kaldığı yerden sürer
-        if (!sameNamed[1].connected) return resumeSeat(room, sameNamed[0], peerId, { takeover: true });
+        if (!sameNamed[1].connected) return resumeSeat(room, sameNamed[0], peerId, { takeover: true, access });
         return reject(`"${userName}" adıyla şu an bağlı biri var. Bu sensen, önce diğer cihazdaki oyunu kapat ya da yarım dakika bekleyip tekrar dene; koltuğuna kaldığın yerden dönersin. Değilsen başka bir isim seç.`);
       }
       const nameTaken = Object.values(room.pending).some((p) => sameName(p.userName, userName));
@@ -1507,7 +1711,7 @@ io.on('connection', (socket) => {
       if (room.state === 'playing') {
         const controller = controllerId(room);
         if (!controller || !room.players[controller]?.connected) return reject('Bu odada oyun sürüyor ve oda yöneticisi şu an bağlı değil, bu yüzden giriş onaylanamıyor. Oyun bitince tekrar dene.');
-        room.pending[socket.id] = { peerId, userName, avatar };
+        room.pending[socket.id] = { peerId, userName, avatar, accessGrant: access.r === 'player' ? access.g : null };
         socket.data.pendingRoom = room.id;
         emitTo(room, controller, 'spectator-request', { socketId: socket.id, userName });
         socket.emit('spectator-pending', 'Bu odada şu an oyun sürüyor. Oda yöneticisi onaylarsa bu oyunu izleyici olarak takip edecek, sonraki oyunda oynayacaksın.');
@@ -1533,6 +1737,7 @@ io.on('connection', (socket) => {
       micOn: false,
       disconnectTimer: null,
       chatTimes: [],
+      accessGrant: access.r === 'player' ? access.g : null,
     };
     joinAsPlayer(socket, room, peerId, player);
     socket.to(room.id).emit('user-connected', peerId, userName, null, 0);
@@ -1575,6 +1780,7 @@ io.on('connection', (socket) => {
       micOn: false,
       disconnectTimer: null,
       chatTimes: [],
+      accessGrant: req.accessGrant || null,
     });
     target.to(room.id).emit('user-connected', req.peerId, req.userName, isPlaying ? 'spectator' : null, 0);
     sendFullState(target, room, req.peerId);
@@ -1684,6 +1890,8 @@ io.on('connection', (socket) => {
       p.elderShieldUsed = false;
       p.wasVampire = false;
       p.swapBlockedRound = null;
+      p.lastRole = null;
+      p.lastWasVampire = false;
       if (id === room.moderator) p.role = 'moderator';
       else if (p.role === 'spectator') p.role = null;
     });
@@ -1855,6 +2063,8 @@ io.on('connection', (socket) => {
       room.settings.modEnabled = false;
     }
     Object.values(room.players).forEach((p) => {
+      p.lastRole = isParticipantRole(p.role) ? p.role : null;
+      p.lastWasVampire = !!p.wasVampire && p.role !== 'vampire';
       p.role = null;
       p.isDead = false;
       p.left = false;
@@ -1916,6 +2126,7 @@ io.on('connection', (socket) => {
   });
 
   socket.on('disconnect', () => {
+    dropAccessRequest(socket);
     if (socket.data.pendingRoom) {
       const room = rooms[socket.data.pendingRoom];
       if (room && room.pending[socket.id]) {
@@ -1944,6 +2155,8 @@ if (require.main === module) {
   const PORT = process.env.PORT || 3001;
   server.listen(PORT, () => {
     console.log(`Signaling server listening on port ${PORT}`);
+    console.log(ACCESS_ENABLED ? '[Erişim] Giriş izni açık: sadece sahibin onayladığı cihazlar girebilir (misafir izni oda kapanana kadar).' : '[Erişim] OWNER_KEY tanımlı değil: giriş izni kapalı, herkes girebilir.');
+    if (ACCESS_ENABLED && OWNER_KEY.length < 10) console.warn('[Erişim] UYARI: OWNER_KEY çok kısa; en az 12 karakterlik bir şifre kullanın.');
   });
 }
 
