@@ -588,7 +588,9 @@ function chatAccess(room, pid) {
     read.push('vampire');
     if (p.role === 'vampire' && !p.isDead) write.push('vampire');
   }
-  if (ghost || isMod) {
+  // Son kurşununu bekleyen avcı ölüdür ama Ölüler kanalını atışını yapana kadar göremez
+  const hunterWaiting = room.pendingHunter === pid || room.hunter?.pid === pid;
+  if ((ghost && !hunterWaiting) || isMod) {
     read.push('dead');
     if (ghost) write.push('dead');
   }
@@ -910,8 +912,9 @@ function killPlayer(room, pid, cause, flavor = '', method = null) {
     scene.sound = Math.floor(Math.random() * DEATH_SOUND_COUNT);
     room.deathGapMs = Math.max(room.deathGapMs || 0, scene.duration);
   }
-  io.to(room.id).emit('player-killed', pid, cause, flavor, reveal ? p.role : null, p.will || '', method, scene);
+  // Avcı, atışını yapana kadar Ölüler kanalını göremez (diğer ölüler vampiri söyleyebilir)
   if (p.role === 'hunter' && cause !== 'left') room.pendingHunter = pid;
+  io.to(room.id).emit('player-killed', pid, cause, flavor, reveal ? p.role : null, p.will || '', method, scene);
   emitPrivateState(room, pid);
   sendChatHistory(room, pid);
 }
@@ -1013,8 +1016,15 @@ function resolveDawn(room) {
       rd.nightVictim = null;
     } else {
       rd.nightVictimRole = room.players[target].role;
-      room.players[target].killedBy = room.settings.ghostsSeeAll ? (room.pendingKillers || []) : [];
-      if (room.settings.ghostsSeeAll) emitTo(room, target, 'killed-by', room.players[target].killedBy);
+      const killers = room.settings.ghostsSeeAll ? (room.pendingKillers || []) : [];
+      if (room.players[target].role === 'hunter') {
+        // Avcı son kurşununu atmadan kendisini kimin öldürdüğünü öğrenmemeli: atıştan sonra söylenir
+        room.players[target].killedBy = [];
+        room.players[target].hiddenKillers = killers;
+      } else {
+        room.players[target].killedBy = killers;
+        if (room.settings.ghostsSeeAll) emitTo(room, target, 'killed-by', killers);
+      }
       // Vampir öldürme şekli seçmediyse animasyon rastgele seçilir
       const method = KILL_METHODS[room.nightMethod] ? room.nightMethod : pickRandom(Object.keys(KILL_METHODS));
       const flavor = room.nightFlavor || KILL_METHODS[method];
@@ -1129,10 +1139,21 @@ function executePlayer(room, pid) {
   return afterDeaths(room, 'night');
 }
 
+// Avcının atışından sonra (ayar açıksa) onu öldüren vampirler kendisine söylenir
+function revealHunterKillers(room, pid) {
+  const hp = room.players[pid];
+  if (!hp || !hp.hiddenKillers) return;
+  hp.killedBy = hp.hiddenKillers;
+  hp.hiddenKillers = null;
+  if (hp.killedBy.length) emitTo(room, pid, 'killers-revealed', hp.killedBy);
+  emitPrivateState(room, pid);
+}
+
 function resolveHunter(room) {
   const info = room.hunter;
   room.hunter = null;
   if (!info) return goTo(room, 'night');
+  revealHunterKillers(room, info.pid);
   const shot = room.actions.hunterShot;
   if (shot && isAlive(room.players[shot])) {
     // Gündüz idamından sonra tur zaten kapanmıştır; atış o tura yazılır
@@ -1905,6 +1926,7 @@ io.on('connection', (socket) => {
       p.deathCause = null;
       p.deathRound = null;
       p.killedBy = null;
+      p.hiddenKillers = null;
       p.elderShieldUsed = false;
       p.wasVampire = false;
       p.swapBlockedRound = null;
@@ -2093,6 +2115,7 @@ io.on('connection', (socket) => {
       p.deathCause = null;
       p.deathRound = null;
       p.killedBy = null;
+      p.hiddenKillers = null;
       p.wasVampire = false;
       p.swapBlockedRound = null;
     });
