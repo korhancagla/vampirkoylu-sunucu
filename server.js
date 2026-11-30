@@ -8,8 +8,17 @@ const app = express();
 app.use(cors());
 app.get('/', (req, res) => res.send('Vampir Köylü sunucusu çalışıyor'));
 
+// Giriş ekranındaki avatar seçici, odaya girmeden önce hangi avatarların alındığını buradan öğrenir
+// (sadece avatar numaraları döner; oyuncu adları gönderilmez)
+app.get('/oda/:roomId/avatarlar', (req, res) => {
+  const roomId = cleanText(req.params.roomId, ROOM_MAX_LEN).toLocaleLowerCase('tr');
+  const room = rooms[roomId];
+  res.json({ taken: room ? [...new Set(Object.values(room.players).map((p) => p.avatar).filter(Boolean))] : [] });
+});
+
 const server = http.createServer(app);
-const io = new Server(server, { cors: { origin: '*', methods: ['GET', 'POST'] } });
+// Ölü bağlantılar (şarjı biten telefon gibi) ~25 sn içinde fark edilsin; aynı isimle başka cihazdan dönülebilsin
+const io = new Server(server, { cors: { origin: '*', methods: ['GET', 'POST'] }, pingInterval: 15000, pingTimeout: 10000 });
 
 // ---------------------------------------------------------------------------
 // Sabitler
@@ -31,6 +40,16 @@ const CHAT_MAX_LEN = 200;
 const WILL_MAX_LEN = 300;
 const NAME_MAX_LEN = 20;
 const ROOM_MAX_LEN = 40;
+// Ölüm sahnesi: animasyon bitmeden sonraki aşama başlamaz (vasiyet varsa okumak için biraz daha)
+const DEATH_SCENE_MS = 9 * TICK_MS;
+const DEATH_WILL_EXTRA_MS = 4 * TICK_MS;
+const DEATH_SOUND_COUNT = 5; // frontend/src/deathSounds.js içindeki çığlık sayısıyla aynı
+// Vampir değişimi açıksa oyunun bu olasılıkla bir gecesinde vampirlik başka birine geçer
+const VAMPIRE_SWAP_CHANCE = process.env.SWAP_CHANCE !== undefined && Number.isFinite(Number(process.env.SWAP_CHANCE)) ? Number(process.env.SWAP_CHANCE) : 0.65;
+// Puan defteri imzası: sunucu yeniden başlasa da oyuncuların sakladığı imzalı defterle puanlar geri gelir
+const SCORE_SECRET = process.env.SCORE_SECRET || 'vampir-koylu-puan-defteri-2026';
+const SNAPSHOT_MAX_AGE_MS = 12 * 3600 * 1000;
+const SNAPSHOT_MAX_LEN = 60000;
 
 // Vampirin seçebileceği hazır öldürme şekilleri (arayüzde her birinin animasyonu var)
 const KILL_METHODS = {
@@ -70,6 +89,8 @@ const DEFAULT_SETTINGS = {
   revealRoles: true,
   silentNight: true,
   inPersonMode: false,
+  showVoters: true,
+  vampireSwap: false,
   winScore: 0,
 };
 
@@ -81,7 +102,7 @@ const DURATION_LIMITS = {
   verdictDuration: [5, 120],
   hunterDuration: [5, 60],
 };
-const BOOL_SETTINGS = ['healerEnabled', 'seerEnabled', 'hunterEnabled', 'jesterEnabled', 'trialEnabled', 'revealRoles', 'silentNight', 'inPersonMode', 'elderEnabled', 'peacefulFirstNight', 'ghostsSeeAll'];
+const BOOL_SETTINGS = ['healerEnabled', 'seerEnabled', 'hunterEnabled', 'jesterEnabled', 'trialEnabled', 'revealRoles', 'silentNight', 'inPersonMode', 'elderEnabled', 'peacefulFirstNight', 'ghostsSeeAll', 'showVoters', 'vampireSwap'];
 
 // ---------------------------------------------------------------------------
 // Yardımcılar
@@ -112,6 +133,16 @@ function sanitizeSettings(current, incoming) {
   return next;
 }
 
+// Bir avatarı odada tek kişi kullanabilir. Odadaki herkes (oyundan çıkıp kartı hâlâ görünenler dahil) sayılır.
+const avatarOwner = (room, avatar, exceptId = null) => Object.entries(room.players).find(([id, p]) => id !== exceptId && p.avatar === avatar);
+function freeAvatar(room, wanted, exceptId = null) {
+  if (!avatarOwner(room, wanted, exceptId)) return wanted;
+  const free = [];
+  for (let a = 1; a <= AVATAR_COUNT; a += 1) if (!avatarOwner(room, a, exceptId)) free.push(a);
+  // 27'den kalabalık odada mecburen tekrar eder
+  return free.length ? pickRandom(free) : wanted;
+}
+
 const isParticipant = (p) => !!p && !p.left && p.role !== 'moderator' && p.role !== 'spectator';
 const isAlive = (p) => isParticipant(p) && !p.isDead;
 const entries = (room) => Object.entries(room.players);
@@ -123,7 +154,61 @@ const lobbyParticipantIds = (room) => entries(room)
   .map(([id]) => id);
 const findAliveRole = (room, role) => entries(room).find(([, p]) => p.role === role && isAlive(p));
 const nameOf = (room, pid) => room.players[pid]?.userName || 'Bilinmeyen';
-const scoreOf = (room, name) => Number(room.scoreBook[name]) || 0;
+// Puanlar isme göre tutulur (büyük/küçük harf fark etmez): aynı isimle dönen kaldığı puandan devam eder
+const scoreKey = (name) => String(name || '').toLocaleLowerCase('tr');
+const scoreOf = (room, name) => Number(room.scoreBook[scoreKey(name)]) || 0;
+const statsOf = (room, name) => room.statsBook[scoreKey(name)] || { games: 0, wins: 0, lastGain: 0 };
+function addScore(room, name, gain) {
+  const key = scoreKey(name);
+  room.scoreBook[key] = scoreOf(room, name) + gain;
+  room.scoreNames[key] = name;
+}
+
+// ---------------------------------------------------------------------------
+// İmzalı puan defteri (sunucu yeniden başlarsa puanlar oyunculardan geri gelir)
+// ---------------------------------------------------------------------------
+const signPayload = (payload) => crypto.createHmac('sha256', SCORE_SECRET).update(payload).digest('base64url');
+
+function scoreSnapshot(room) {
+  const payload = JSON.stringify({
+    roomId: room.id,
+    ts: room.scoreTs,
+    scoreBook: room.scoreBook,
+    statsBook: room.statsBook,
+    scoreNames: room.scoreNames,
+    vampireBook: room.vampireBook,
+    gameNumber: room.gameNumber,
+  });
+  return { payload, sig: signPayload(payload) };
+}
+
+function emitScoreSnapshot(room) {
+  room.scoreTs = Math.max(Date.now(), (room.scoreTs || 0) + 1);
+  io.to(room.id).emit('score-snapshot', scoreSnapshot(room));
+}
+
+const plainObject = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
+
+// Sadece bu sunucunun imzaladığı, odadaki kayıttan daha yeni ve 12 saatten eski olmayan defter kabul edilir.
+// Odada daha yeni bir oyun oynandıysa eski defter yok sayılır.
+function restoreSnapshot(room, snap) {
+  if (!snap || typeof snap.payload !== 'string' || typeof snap.sig !== 'string' || snap.payload.length > SNAPSHOT_MAX_LEN) return false;
+  const expected = Buffer.from(signPayload(snap.payload));
+  const given = Buffer.from(snap.sig);
+  if (expected.length !== given.length || !crypto.timingSafeEqual(expected, given)) return false;
+  let data;
+  try { data = JSON.parse(snap.payload); } catch { return false; }
+  if (!data || data.roomId !== room.id || typeof data.ts !== 'number') return false;
+  if (data.ts <= (room.scoreTs || 0) || Date.now() - data.ts > SNAPSHOT_MAX_AGE_MS) return false;
+  room.scoreBook = { ...plainObject(data.scoreBook) };
+  room.statsBook = { ...plainObject(data.statsBook) };
+  room.scoreNames = { ...plainObject(data.scoreNames) };
+  room.vampireBook = { ...plainObject(data.vampireBook) };
+  room.gameNumber = Math.max(room.gameNumber, Number(data.gameNumber) || 1);
+  room.scoreTs = data.ts;
+  console.log(`[Room ${room.id}] puan defteri geri yüklendi (${Object.keys(room.scoreBook).length} oyuncu)`);
+  return true;
+}
 
 function emitTo(room, pid, event, ...args) {
   const p = room.players[pid];
@@ -173,6 +258,12 @@ function createRoom(roomId, adminId) {
     customRolesMap: {},
     scoreBook: {},
     statsBook: {},
+    scoreNames: {},
+    vampireBook: {},
+    scoreTs: 0,
+    swapPlan: null,
+    vampireLog: [],
+    deathGapMs: 0,
     chat: { all: [], vampire: [], dead: [] },
     settings: { ...DEFAULT_SETTINGS },
   };
@@ -201,18 +292,39 @@ function publicPlayers(room) {
       micOn: !!p.micOn,
       deathCause: p.isDead && room.state !== 'lobby' && p.role !== 'spectator' ? (p.deathCause || null) : null,
       deathRound: p.isDead && room.state !== 'lobby' ? (p.deathRound || null) : null,
-      stats: room.statsBook[p.userName] || { games: 0, wins: 0, lastGain: 0 },
+      stats: statsOf(room, p.userName),
     };
   });
   return result;
 }
 const isParticipantRole = (role) => role && role !== 'spectator' && role !== 'moderator';
 
+// "Kim kime oy verdi" kapalıysa tarihçede sadece oy sayıları kalır (isimler hiç gönderilmez)
+function tallyVotes(votes) {
+  const counts = {};
+  Object.values(votes || {}).forEach((target) => { counts[target] = (counts[target] || 0) + 1; });
+  return counts;
+}
+function hideVoters(r) {
+  const copy = { ...r, dayVotes: {}, dayVoteCounts: tallyVotes(r.dayVotes), votersHidden: true };
+  if (r.firstVotes) {
+    copy.firstVotes = null;
+    copy.firstVoteCounts = tallyVotes(r.firstVotes);
+  }
+  if (r.trial) {
+    copy.trial = { ...r.trial };
+    delete copy.trial.guiltyVoters;
+    delete copy.trial.innocentVoters;
+  }
+  return copy;
+}
+
 // Oyun sürerken kurtarılan kişinin adı gizli; roller sadece "ölünce rolü göster" açıksa görünür
-function publicRounds(rounds, finished, reveal = false) {
+function publicRounds(rounds, finished, reveal = false, showVoters = true) {
   return rounds.map((r) => {
-    if (finished) return { ...r };
-    const copy = { ...r, savedName: null };
+    const copy = showVoters ? { ...r } : hideVoters(r);
+    if (finished) return copy;
+    copy.savedName = null;
     if (!reveal) {
       copy.nightVictimRole = null;
       copy.dayVictimRole = null;
@@ -221,8 +333,9 @@ function publicRounds(rounds, finished, reveal = false) {
     return copy;
   });
 }
-const roomRounds = (room) => publicRounds(room.roundsData, room.state === 'finished', room.settings.revealRoles);
-const roomCurrentRound = (room) => (room.currentRoundData ? publicRounds([room.currentRoundData], false, room.settings.revealRoles)[0] : null);
+const showVotersOn = (room) => room.settings.showVoters !== false;
+const roomRounds = (room) => publicRounds(room.roundsData, room.state === 'finished', room.settings.revealRoles, showVotersOn(room));
+const roomCurrentRound = (room) => (room.currentRoundData ? publicRounds([room.currentRoundData], false, room.settings.revealRoles, showVotersOn(room))[0] : null);
 
 function publicTrial(room) {
   if (!room.trial) return null;
@@ -282,6 +395,8 @@ function privateState(room, pid) {
     selfHealUsed: !!p.selfHealUsed,
     killedBy: p.killedBy || null,
     elderShieldUsed: !!p.elderShieldUsed,
+    // Vampirliğini bu gece kaybeden kişi bu gece (ve şafakta) yeni rolüyle eylem yapamaz
+    actionBlocked: room.state === 'playing' && p.swapBlockedRound === room.round,
     allRoles: null,
   };
   if (room.state === 'playing' && (p.role === 'vampire' || pid === room.moderator)) state.teammates = vampireIds(room);
@@ -320,10 +435,19 @@ function broadcastVotes(room) {
   }, VOTE_BATCH_MS);
 }
 
+// Hedef → oy verenlerin listesi ("kim kime oy verdi" açıksa herkese gider)
+function voterMap(votes) {
+  const map = {};
+  Object.entries(votes).forEach(([voter, target]) => {
+    if (target) (map[target] = map[target] || []).push(voter);
+  });
+  return map;
+}
+
 function sendVotes(room) {
   const counts = voteCounts(room.actions.votes);
   if (room.phase === 'day' || room.phase === 'revote') {
-    io.to(room.id).emit('vote-counts', counts);
+    io.to(room.id).emit('vote-counts', counts, showVotersOn(room) ? voterMap(room.actions.votes) : null);
   } else if (room.phase === 'night') {
     emitToIds(room, [...vampireIds(room), room.moderator].filter(Boolean), 'vote-counts', counts);
   } else if (room.phase === 'dawn' && room.moderator) {
@@ -341,10 +465,13 @@ function broadcastVerdict(room) {
 
 function sendVerdict(room) {
   const values = Object.values(room.actions.verdict);
-  io.to(room.id).emit('verdict-counts', {
-    guilty: values.filter(Boolean).length,
-    innocent: values.filter((v) => !v).length,
-  });
+  const counts = { guilty: values.filter(Boolean).length, innocent: values.filter((v) => !v).length };
+  if (showVotersOn(room)) {
+    const list = Object.entries(room.actions.verdict);
+    counts.guiltyIds = list.filter(([, v]) => v).map(([id]) => id);
+    counts.innocentIds = list.filter(([, v]) => !v).map(([id]) => id);
+  }
+  io.to(room.id).emit('verdict-counts', counts);
 }
 
 // ---------------------------------------------------------------------------
@@ -470,6 +597,54 @@ function durationFor(room, phase) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Vampir değişimi: oyunun bir gecesinde vampirlik rastgele başka birine geçebilir
+// ---------------------------------------------------------------------------
+// Oyun kişi sayısına göre kaç tur sürebilir; değişim 2. tur ile bu tur arasında bir gece olur
+function planVampireSwap(room, playerCount, vampireCount) {
+  room.swapPlan = null;
+  if (!room.settings.vampireSwap || Math.random() >= VAMPIRE_SWAP_CHANCE) return;
+  const lastRound = Math.max(2, Math.floor((playerCount - 2 * vampireCount + 1) / 2));
+  room.swapPlan = { round: 2 + Math.floor(Math.random() * (lastRound - 1)), done: false };
+}
+
+// Rol özel durumu rolle birlikte el değiştirir (şifacının "dün korudu" kaydı gibi)
+const ROLE_STATE_KEYS = { healer: ['lastHealTarget', 'selfHealUsed'], elder: ['elderShieldUsed'] };
+
+function performVampireSwap(room) {
+  const plan = room.swapPlan;
+  if (!plan || plan.done || room.round !== plan.round) return;
+  plan.done = true;
+  const vampires = aliveVampireIds(room);
+  // Deli kendi başına oynar; vampirliği o almaz
+  const candidates = aliveIds(room).filter((id) => room.players[id].role !== 'vampire' && room.players[id].role !== 'jester');
+  if (!vampires.length || !candidates.length) return;
+  const fromId = pickRandom(vampires);
+  const toId = pickRandom(candidates);
+  const from = room.players[fromId];
+  const to = room.players[toId];
+  const newRole = to.role;
+  (ROLE_STATE_KEYS[newRole] || []).forEach((key) => { from[key] = to[key]; to[key] = key === 'lastHealTarget' ? null : false; });
+  from.role = newRole;
+  to.role = 'vampire';
+  from.wasVampire = true;
+  from.swapBlockedRound = room.round;
+  room.vampireLog.push({ round: room.round, from: from.userName, to: to.userName, fromRole: newRole });
+  room.swapAnnouncePending = true;
+  if (room.currentRoundData) room.currentRoundData.vampireSwap = true;
+  console.log(`[Room ${room.id}] vampir değişimi: ${from.userName} -> ${to.userName}`);
+
+  emitTo(room, toId, 'vampire-swap', { type: 'gained', round: room.round });
+  emitTo(room, fromId, 'vampire-swap', { type: 'lost', newRole, round: room.round });
+  if (room.moderator) emitTo(room, room.moderator, 'vampire-swap', { type: 'moderator', from: from.userName, to: to.userName, newRole });
+  emitPrivateStates(room);
+  if (vampireIds(room).length > 1) {
+    systemChat(room, 'vampire', 'Takımınızda değişiklik var: içinizden biri vampirliğini kaybetti, yerine yeni bir vampir katıldı. Kırmızı rozetlere bakın.');
+  } else {
+    systemChat(room, 'vampire', 'Vampirlik bu gece sana geçti. Kurbanını seç.');
+  }
+}
+
 function startPhase(room, phase) {
   if (room.state !== 'playing') return;
   clearTimers(room);
@@ -478,12 +653,22 @@ function startPhase(room, phase) {
   room.paused = false;
   room.actions = freshActions();
   room.timeLeft = durationFor(room, phase);
+  if (phase === 'night') performVampireSwap(room);
+  // Sabah uyanınca herkes vampirin değiştiğini öğrenir (kimin olduğu söylenmez)
+  let swapped = false;
+  if (phase === 'day' && room.swapAnnouncePending) {
+    room.swapAnnouncePending = false;
+    swapped = true;
+    pushHistory(room, { round: room.round, phase: 'night', event: 'Gece vampirlik el değiştirdi! Vampirlerden biri gücünü başka birine devretti.', flavor: '' });
+    systemChat(room, 'all', '🔄 Gece vampirlik el değiştirdi! Vampirlerden biri gücünü başka birine devretti; artık vampir başka biri.');
+  }
   io.to(room.id).emit('votes-cleared');
   io.to(room.id).emit('phase-changed', phase, {
     timeLeft: room.timeLeft,
     trial: publicTrial(room),
     hunter: room.hunter ? room.hunter.pid : null,
     round: room.round,
+    swapped,
   });
   emitChatAccess(room);
   runTicker(room);
@@ -491,7 +676,10 @@ function startPhase(room, phase) {
 
 function goTo(room, phase) {
   clearTimers(room);
-  const gap = room.fastNext ? FAST_GAP_MS : PHASE_GAP_MS;
+  // Biri öldüyse ölüm sahnesi bitene kadar beklenir; kimse ekrana basıp erken geçemez
+  let gap = room.fastNext ? FAST_GAP_MS : PHASE_GAP_MS;
+  if (room.deathGapMs) gap = Math.max(gap, room.deathGapMs);
+  room.deathGapMs = 0;
   room.fastNext = false;
   room.gapTimer = setTimeout(() => startPhase(room, phase), gap);
 }
@@ -535,6 +723,7 @@ function autoAdvance(room) {
 
 // İlk gece barışı: oyunu uzatmak için 1. gece kimse öldürülemez
 const isPeacefulNight = (room) => !!room.settings.peacefulFirstNight && room.round === 1;
+const isActionBlocked = (room, p) => !!p && p.swapBlockedRound === room.round;
 
 // Bu aşamada herkes yapması gerekeni yaptı mı?
 function readyToAdvance(room) {
@@ -544,7 +733,8 @@ function readyToAdvance(room) {
       const vampires = isPeacefulNight(room) ? [] : aliveVampireIds(room);
       const allVoted = vampires.every((id) => a.votes[id]);
       const agreed = vampires.length === 0 || new Set(vampires.map((id) => a.votes[id])).size === 1;
-      const seerReady = !findAliveRole(room, 'seer') || !!a.seer;
+      const seer = findAliveRole(room, 'seer');
+      const seerReady = !seer || isActionBlocked(room, seer[1]) || !!a.seer;
       return allVoted && agreed && seerReady;
     }
     case 'dawn': return !!a.heal;
@@ -614,7 +804,14 @@ function killPlayer(room, pid, cause, flavor = '', method = null) {
     left: `${p.userName} oyunu terk etti.`,
   };
   pushHistory(room, { round: room.round, phase: cause, event: events[cause] || `${p.userName} öldü.`, flavor });
-  io.to(room.id).emit('player-killed', pid, cause, flavor, reveal ? p.role : null, p.will || '', method);
+  // Ölüm sahnesi herkeste aynı süre ve aynı sesle oynar; sonraki aşama sahne bitince başlar
+  const scene = { duration: 0, sound: null };
+  if (cause !== 'left') {
+    scene.duration = DEATH_SCENE_MS + (p.will ? DEATH_WILL_EXTRA_MS : 0);
+    scene.sound = Math.floor(Math.random() * DEATH_SOUND_COUNT);
+    room.deathGapMs = Math.max(room.deathGapMs || 0, scene.duration);
+  }
+  io.to(room.id).emit('player-killed', pid, cause, flavor, reveal ? p.role : null, p.will || '', method, scene);
   if (p.role === 'hunter' && cause !== 'left') room.pendingHunter = pid;
   emitPrivateState(room, pid);
   sendChatHistory(room, pid);
@@ -719,8 +916,9 @@ function resolveDawn(room) {
       rd.nightVictimRole = room.players[target].role;
       room.players[target].killedBy = room.settings.ghostsSeeAll ? (room.pendingKillers || []) : [];
       if (room.settings.ghostsSeeAll) emitTo(room, target, 'killed-by', room.players[target].killedBy);
-      const method = KILL_METHODS[room.nightMethod] ? room.nightMethod : null;
-      const flavor = room.nightFlavor || (method ? KILL_METHODS[method] : 'Kanı emildi');
+      // Vampir öldürme şekli seçmediyse animasyon rastgele seçilir
+      const method = KILL_METHODS[room.nightMethod] ? room.nightMethod : pickRandom(Object.keys(KILL_METHODS));
+      const flavor = room.nightFlavor || KILL_METHODS[method];
       rd.nightKillMethod = method;
       rd.nightKillFlavor = flavor;
       killPlayer(room, target, 'night', flavor, method);
@@ -789,11 +987,22 @@ function resolveVerdict(room) {
   const values = Object.values(room.actions.verdict);
   const guilty = values.filter(Boolean).length;
   const innocent = values.length - guilty;
-  room.currentRoundData.trial = { accused: nameOf(room, accused), guilty, innocent, executed: guilty > innocent };
+  const verdicts = Object.entries(room.actions.verdict);
+  // Sanık ancak "Bırakılsın" diyenler çoğunluktaysa kurtulur. Kimse oy vermezse ya da oylar eşitse asılır.
+  const executed = !!accused && guilty >= innocent && isAlive(room.players[accused]);
+  room.currentRoundData.trial = {
+    accused: nameOf(room, accused),
+    guilty,
+    innocent,
+    executed,
+    noVotes: values.length === 0,
+    guiltyVoters: verdicts.filter(([, v]) => v).map(([id]) => nameOf(room, id)),
+    innocentVoters: verdicts.filter(([, v]) => !v).map(([id]) => nameOf(room, id)),
+  };
   room.trial = null;
   // Karar sonucu herkese sayılarıyla duyurulur (kaç kişi asılsın / bırakılsın dedi)
-  io.to(room.id).emit('verdict-result', { accusedId: accused, name: nameOf(room, accused), guilty, innocent, executed: !!accused && guilty > innocent });
-  if (accused && guilty > innocent && isAlive(room.players[accused])) return executePlayer(room, accused);
+  io.to(room.id).emit('verdict-result', { accusedId: accused, name: nameOf(room, accused), guilty, innocent, executed, noVotes: values.length === 0 });
+  if (executed) return executePlayer(room, accused);
   pushHistory(room, { round: room.round, phase: 'day', event: `${nameOf(room, accused)} savunmasını yaptı ve halk onu bıraktı (${guilty} asılsın / ${innocent} bırakılsın).`, flavor: '' });
   endRound(room);
   return afterDeaths(room, 'night');
@@ -827,15 +1036,36 @@ function resolveHunter(room) {
     // Deli avcı tarafından vurulursa kazanamaz; sadece idamla kazanır
     killPlayer(room, shot, 'hunter', 'Avcının son kurşunu');
     if (rd === room.currentRoundData) io.to(room.id).emit('current-round-updated', roomCurrentRound(room));
-    else io.to(room.id).emit('round-upsert', publicRounds([rd], room.state === 'finished', room.settings.revealRoles)[0]);
+    else io.to(room.id).emit('round-upsert', publicRounds([rd], room.state === 'finished', room.settings.revealRoles, showVotersOn(room))[0]);
   }
   return afterDeaths(room, info.next);
+}
+
+// Oyun sonu ekranı için herkesin rolü, nasıl öldüğü ve puanı
+function buildRolesMap(room, gains = {}) {
+  const rolesMap = {};
+  entries(room).forEach(([id, p]) => {
+    rolesMap[id] = {
+      userName: p.userName,
+      role: p.role,
+      isDead: !!p.isDead,
+      left: !!p.left,
+      score: scoreOf(room, p.userName),
+      gain: gains[id] || 0,
+      deathCause: p.isDead && isParticipantRole(p.role) ? (p.deathCause || null) : null,
+      deathRound: p.isDead ? (p.deathRound || null) : null,
+      wasVampire: !!p.wasVampire,
+    };
+  });
+  return rolesMap;
 }
 
 function finishGame(room, winner, options = {}) {
   if (room.state !== 'playing') return false;
   const { awardScores = true, forced = false, jesterId = null } = options;
   clearTimers(room);
+  room.deathGapMs = 0;
+  room.swapAnnouncePending = false;
   room.state = 'finished';
   room.phase = 'finished';
   room.phaseOpen = false;
@@ -857,7 +1087,7 @@ function finishGame(room, winner, options = {}) {
       if (winner === 'vampires' && p.role === 'vampire' && !p.left) gain = 2 + (!p.isDead && aliveVampires === 1 ? 1 : 0);
       if (winner === 'jester' && id === jesterId) gain = 3;
       if (gain) {
-        room.scoreBook[p.userName] = scoreOf(room, p.userName) + gain;
+        addScore(room, p.userName, gain);
         gains[id] = gain;
       }
     });
@@ -866,22 +1096,21 @@ function finishGame(room, winner, options = {}) {
   if (!forced) {
     entries(room).forEach(([id, p]) => {
       if (!isParticipantRole(p.role)) return;
-      const before = room.statsBook[p.userName] || { games: 0, wins: 0, lastGain: 0 };
+      const before = statsOf(room, p.userName);
       const won = (winner === 'villagers' && TOWN_ROLES.includes(p.role))
         || (winner === 'vampires' && p.role === 'vampire')
         || (winner === 'jester' && id === jesterId);
-      room.statsBook[p.userName] = {
+      room.statsBook[scoreKey(p.userName)] = {
         games: before.games + 1,
         wins: before.wins + (won && !p.left ? 1 : 0),
         lastGain: gains[id] || 0,
       };
+      room.scoreNames[scoreKey(p.userName)] = p.userName;
     });
   }
 
-  const rolesMap = {};
-  entries(room).forEach(([id, p]) => {
-    rolesMap[id] = { userName: p.userName, role: p.role, isDead: p.isDead, left: !!p.left, score: scoreOf(room, p.userName), gain: gains[id] || 0 };
-  });
+  const rolesMap = buildRolesMap(room, gains);
+  room.lastResult = { winner, forced, jesterId };
 
   // Bitiş puanı: hedefe ilk ulaşan (en yüksek puanlı) maçı kazanır
   let champions = [];
@@ -889,21 +1118,24 @@ function finishGame(room, winner, options = {}) {
     const reached = Object.entries(room.scoreBook).filter(([, sc]) => sc >= room.settings.winScore);
     if (reached.length) {
       const top = Math.max(...reached.map(([, sc]) => sc));
-      champions = reached.filter(([, sc]) => sc === top).map(([name, score]) => ({ name, score }));
+      champions = reached.filter(([, sc]) => sc === top).map(([key, score]) => ({ name: room.scoreNames[key] || key, score }));
       room.matchOver = true;
     }
   }
 
+  const rounds = room.roundsData.map((r) => (showVotersOn(room) ? { ...r } : hideVoters(r)));
   room.gamesHistory.push({
     gameNumber: room.gameNumber,
     winner,
     forced,
-    rounds: room.roundsData.map((r) => ({ ...r })),
-    players: Object.values(rolesMap).filter((p) => isParticipantRole(p.role)).map((p) => ({ userName: p.userName, role: p.role, isDead: p.isDead, gain: p.gain })),
+    rounds,
+    swaps: room.vampireLog.map((s) => ({ ...s })),
+    players: Object.values(rolesMap).filter((p) => isParticipantRole(p.role)).map((p) => ({ userName: p.userName, role: p.role, isDead: p.isDead, gain: p.gain, wasVampire: p.wasVampire })),
   });
   io.to(room.id).emit('games-history-updated', room.gamesHistory);
   console.log(`[Room ${room.id}] GAME OVER - Winner: ${winner}${forced ? ' (forced)' : ''}`);
-  io.to(room.id).emit('game-over', { winner, playersDetails: rolesMap, forced, jesterId, champions, winScore: room.settings.winScore });
+  io.to(room.id).emit('game-over', { winner, playersDetails: rolesMap, forced, jesterId, champions, winScore: room.settings.winScore, swaps: room.vampireLog });
+  emitScoreSnapshot(room);
   emitRoomInfo(room);
   emitPrivateStates(room);
   emitChatAccess(room);
@@ -949,18 +1181,61 @@ function roleLabel(role) {
   return { vampire: 'Vampir', healer: 'Şifacı', seer: 'Kahin', hunter: 'Avcı', jester: 'Deli', elder: 'Yaşlı Köylü', villager: 'Köylü' }[role] || role;
 }
 
+function shuffle(list) {
+  const out = [...list];
+  for (let i = out.length - 1; i > 0; i -= 1) {
+    const j = crypto.randomInt(i + 1);
+    [out[i], out[j]] = [out[j], out[i]];
+  }
+  return out;
+}
+
+// Ağırlıklı, tekrarsız seçim
+function weightedPick(ids, count, weightOf) {
+  const pool = [...ids];
+  const picked = [];
+  while (picked.length < count && pool.length) {
+    const weights = pool.map(weightOf);
+    const total = weights.reduce((a, b) => a + b, 0);
+    let r = Math.random() * total;
+    let index = 0;
+    for (; index < pool.length - 1; index += 1) {
+      r -= weights[index];
+      if (r <= 0) break;
+    }
+    picked.push(pool.splice(index, 1)[0]);
+  }
+  return picked;
+}
+
+// Vampir hep aynı kişilere düşmesin: daha önce vampir olanların şansı azalır,
+// bir önceki oyunun vampiri (yeterli aday varsa) neredeyse hiç seçilmez.
+function vampireWeight(room, id) {
+  const rec = room.vampireBook[scoreKey(nameOf(room, id))] || { count: 0, lastGame: 0 };
+  let weight = 1 / (1 + rec.count) ** 2;
+  if (rec.lastGame && rec.lastGame === room.gameNumber - 1) weight *= 0.03;
+  else if (rec.lastGame && rec.lastGame === room.gameNumber - 2) weight *= 0.35;
+  return weight;
+}
+
+function recordVampires(room) {
+  vampireIds(room).forEach((id) => {
+    const key = scoreKey(nameOf(room, id));
+    const rec = room.vampireBook[key] || { count: 0, lastGame: 0 };
+    room.vampireBook[key] = { count: rec.count + 1, lastGame: room.gameNumber };
+  });
+}
+
 function assignRoles(room, ids, vCount, specials) {
   if (room.moderator) {
     ids.forEach((id) => { room.players[id].role = room.customRolesMap[id] || 'villager'; });
-    return;
+  } else {
+    const vampires = weightedPick(ids, vCount, (id) => vampireWeight(room, id));
+    const rest = shuffle(ids.filter((id) => !vampires.includes(id)));
+    vampires.forEach((id) => { room.players[id].role = 'vampire'; });
+    rest.forEach((id, index) => { room.players[id].role = specials[index] || 'villager'; });
   }
-  const shuffled = [...ids];
-  for (let i = shuffled.length - 1; i > 0; i -= 1) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
-  }
-  const roles = [...Array(vCount).fill('vampire'), ...specials];
-  shuffled.forEach((id, index) => { room.players[id].role = roles[index] || 'villager'; });
+  recordVampires(room);
 }
 
 // ---------------------------------------------------------------------------
@@ -1056,23 +1331,23 @@ function joinAsPlayer(socket, room, pid, player) {
   socket.join(room.id);
   socket.data.roomId = room.id;
   socket.data.pid = pid;
+  // Seçtiği avatar başkasındaysa boştaki bir avatar verilir
+  const requested = player.avatar;
+  player.avatar = freeAvatar(room, requested, pid);
   room.players[pid] = player;
-  socket.emit('join-accepted', { playerId: pid, token: player.token, roomId: room.id, userName: player.userName });
+  socket.emit('join-accepted', { playerId: pid, token: player.token, roomId: room.id, userName: player.userName, avatar: player.avatar, avatarChanged: player.avatar !== requested });
 }
 
 function sendFullState(socket, room, pid) {
   socket.emit('room-info', buildRoomInfo(room, { full: true }));
+  if (room.scoreTs) socket.emit('score-snapshot', scoreSnapshot(room));
   if (room.state === 'playing') {
     socket.emit('game-started', { phase: room.phase, resume: true });
     socket.emit('phase-changed', room.phase, { timeLeft: room.timeLeft, trial: publicTrial(room), hunter: room.hunter ? room.hunter.pid : null, round: room.round, resume: true });
   }
   if (room.state === 'finished') {
-    const last = room.gamesHistory[room.gamesHistory.length - 1];
-    const rolesMap = {};
-    entries(room).forEach(([id, p]) => {
-      rolesMap[id] = { userName: p.userName, role: p.role, isDead: p.isDead, left: !!p.left, score: scoreOf(room, p.userName) };
-    });
-    socket.emit('game-over', { winner: last?.winner, playersDetails: rolesMap, forced: false, resume: true });
+    const result = room.lastResult || {};
+    socket.emit('game-over', { winner: result.winner, playersDetails: buildRolesMap(room), forced: !!result.forced, jesterId: result.jesterId || null, resume: true, swaps: room.vampireLog });
   }
   emitPrivateState(room, pid);
   sendChatHistory(room, pid);
@@ -1107,6 +1382,7 @@ function handleVote(room, pid, me, targetId) {
 
   if (phase === 'night') {
     if (!isAlive(me)) return 'Öldüğün için gece eylemi yapamazsın.';
+    if (isActionBlocked(room, me)) return 'Vampirliğini bu gece kaybettin; yeni rolünle ilk eylemini bir sonraki gece yapabilirsin.';
     if (me.role === 'vampire') {
       if (isPeacefulNight(room)) return 'İlk gece barışı: bu gece kimse öldürülemez. Takımını tanı, yarın gece avlanırsın.';
       if (!isAlive(target)) return 'Bu oyuncu zaten ölü.';
@@ -1126,6 +1402,7 @@ function handleVote(room, pid, me, targetId) {
 
   if (phase === 'dawn') {
     if (me.role !== 'healer' || !isAlive(me)) return 'Şafakta sadece Şifacı birini koruyabilir.';
+    if (isActionBlocked(room, me)) return 'Vampirliğini bu gece kaybettin; yeni rolünle ilk eylemini bir sonraki gece yapabilirsin.';
     if (!isAlive(target)) return 'Sadece hayattaki birini koruyabilirsin.';
     if (targetId === me.lastHealTarget) return 'Bu kişiyi dün gece korudun; aynı kişiyi üst üste iki gece koruyamazsın.';
     if (targetId === pid && me.selfHealUsed) return 'Kendini bir oyunda yalnızca bir kez koruyabilirsin ve bu hakkını kullandın.';
@@ -1160,7 +1437,41 @@ io.on('connection', (socket) => {
   };
   const reject = (msg) => socket.emit('join-rejected', msg);
 
-  socket.on('join-room', (rawRoomId, rawPeerId, rawName, _ignoredScore, rawToken, rawAvatar) => {
+  // Var olan bir koltuğa bu soketle oturur (sayfa yenileme, bağlantı kopması ya da başka cihazdan aynı isimle dönüş)
+  const resumeSeat = (room, seatId, peerId, { takeover = false } = {}) => {
+    let pid = seatId;
+    if (peerId !== pid) {
+      if (room.players[peerId]) return reject('Bağlantı kurulurken bir çakışma oldu. Sayfayı yenileyip tekrar dene.');
+      renamePlayer(room, pid, peerId);
+      pid = peerId;
+    }
+    const p = room.players[pid];
+    if (p.disconnectTimer) clearTimeout(p.disconnectTimer);
+    p.disconnectTimer = null;
+    const oldSocket = p.socketId && io.sockets.sockets.get(p.socketId);
+    if (oldSocket && oldSocket.id !== socket.id) {
+      oldSocket.data.roomId = null;
+      oldSocket.disconnect(true);
+    }
+    // Başka cihazdan devralınca eski cihazın anahtarı geçersiz olur
+    if (takeover) p.token = crypto.randomUUID();
+    p.socketId = socket.id;
+    p.connected = true;
+    socket.join(room.id);
+    socket.data.roomId = room.id;
+    socket.data.pid = pid;
+    socket.emit('join-accepted', { playerId: pid, token: p.token, roomId: room.id, userName: p.userName, resumed: true, takeover, avatar: p.avatar });
+    if (!room.admin || !room.players[room.admin]?.connected) transferControl(room);
+    socket.to(room.id).emit('user-connected', pid, p.userName, null, 0);
+    sendFullState(socket, room, pid);
+    // Yeni cihazda rolünü hatırlatmak için rol ekranı bir kez daha gösterilir
+    if (takeover && room.state === 'playing' && p.role) socket.emit('role-assigned', p.role);
+    if (takeover) console.log(`[Room ${room.id}] ${p.userName} başka bir cihazdan koltuğuna döndü`);
+    emitRoomInfo(room);
+    return undefined;
+  };
+
+  socket.on('join-room', (rawRoomId, rawPeerId, rawName, _ignoredScore, rawToken, rawAvatar, rawSnapshot) => {
     const avatar = clampInt(rawAvatar, 1, AVATAR_COUNT, 1 + Math.floor(Math.random() * AVATAR_COUNT));
     if (socket.data.roomId || socket.data.pendingRoom) return;
     const roomId = cleanText(rawRoomId, ROOM_MAX_LEN).toLocaleLowerCase('tr');
@@ -1170,48 +1481,27 @@ io.on('connection', (socket) => {
     if (!roomId || !peerId || !userName) return reject('Oyuncu adı ve oda kodu boş olamaz.');
 
     let room = rooms[roomId];
+    // Sunucu yeniden başladıysa ya da oda kapanıp yeniden açıldıysa oyuncunun sakladığı imzalı puan defteri geri yüklenir
+    if (room && rawSnapshot) restoreSnapshot(room, rawSnapshot);
 
     // 1) Oturum anahtarıyla geri dönüş (sayfa yenileme, bağlantı kopması)
     if (room && token) {
       const found = entries(room).find(([, p]) => p.token === token);
-      if (found) {
-        let [pid, p] = found;
-        if (peerId !== pid) {
-          if (room.players[peerId]) return reject('Bağlantı kurulurken bir çakışma oldu. Sayfayı yenileyip tekrar dene.');
-          renamePlayer(room, pid, peerId);
-          pid = peerId;
-          p = room.players[pid];
-        }
-        if (p.disconnectTimer) clearTimeout(p.disconnectTimer);
-        p.disconnectTimer = null;
-        const oldSocket = p.socketId && io.sockets.sockets.get(p.socketId);
-        if (oldSocket && oldSocket.id !== socket.id) {
-          oldSocket.data.roomId = null;
-          oldSocket.disconnect(true);
-        }
-        p.socketId = socket.id;
-        p.connected = true;
-        socket.join(room.id);
-        socket.data.roomId = room.id;
-        socket.data.pid = pid;
-        socket.emit('join-accepted', { playerId: pid, token: p.token, roomId: room.id, userName: p.userName, resumed: true });
-        if (!room.admin || !room.players[room.admin]?.connected) transferControl(room);
-        socket.to(room.id).emit('user-connected', pid, p.userName, null, 0);
-        sendFullState(socket, room, pid);
-        emitRoomInfo(room);
-        return undefined;
-      }
+      if (found) return resumeSeat(room, found[0], peerId);
     }
 
     // 2) Yeni giriş
     if (room) {
       if (room.players[peerId]) return reject('Bağlantı kurulurken bir çakışma oldu. Sayfayı yenileyip tekrar dene.');
       // Oyunu terk etmiş / odadan çıkarılmış oyuncunun adı yeniden kullanılabilir
-      const sameNamed = Object.values(room.players).find((p) => !p.left && sameName(p.userName, userName));
-      if (sameNamed && !sameNamed.connected && !sameNamed.left) {
-        return reject(`"${userName}" adıyla oynayan oyuncunun bağlantısı kopmuş ve yeri ona ayrılmış durumda. O oyuncu sensen, oyuna ilk girdiğin telefon/tarayıcıdan aynı oda kodu ve isimle tekrar gir; kaldığın yerden devam edersin.`);
+      const sameNamed = entries(room).find(([, p]) => !p.left && sameName(p.userName, userName));
+      if (sameNamed) {
+        // Bağlantısı kopmuş oyuncunun koltuğu aynı isimle başka bir cihazdan/tarayıcıdan devralınabilir
+        // (telefonun şarjı bitti, bilgisayardan devam ediyor gibi): rolü, puanı, durumu kaldığı yerden sürer
+        if (!sameNamed[1].connected) return resumeSeat(room, sameNamed[0], peerId, { takeover: true });
+        return reject(`"${userName}" adıyla şu an bağlı biri var. Bu sensen, önce diğer cihazdaki oyunu kapat ya da yarım dakika bekleyip tekrar dene; koltuğuna kaldığın yerden dönersin. Değilsen başka bir isim seç.`);
       }
-      const nameTaken = !!sameNamed || Object.values(room.pending).some((p) => sameName(p.userName, userName));
+      const nameTaken = Object.values(room.pending).some((p) => sameName(p.userName, userName));
       if (nameTaken) return reject(`"${userName}" adı bu odada zaten kullanılıyor. Başka bir isim seç.`);
 
       if (room.state === 'playing') {
@@ -1226,6 +1516,7 @@ io.on('connection', (socket) => {
     } else {
       room = createRoom(roomId, peerId);
       rooms[roomId] = room;
+      if (rawSnapshot) restoreSnapshot(room, rawSnapshot);
     }
 
     const player = {
@@ -1372,6 +1663,10 @@ io.on('connection', (socket) => {
     room.nightFlavor = null;
     room.trial = null;
     room.hunter = null;
+    room.deathGapMs = 0;
+    room.vampireLog = [];
+    room.swapAnnouncePending = false;
+    room.lastResult = null;
     room.chat.vampire = [];
     room.chat.dead = [];
     Object.values(room.players).forEach((p) => { p.chatReadKey = null; });
@@ -1387,10 +1682,13 @@ io.on('connection', (socket) => {
       p.deathRound = null;
       p.killedBy = null;
       p.elderShieldUsed = false;
+      p.wasVampire = false;
+      p.swapBlockedRound = null;
       if (id === room.moderator) p.role = 'moderator';
       else if (p.role === 'spectator') p.role = null;
     });
     assignRoles(room, check.ids, check.vCount, check.specials);
+    planVampireSwap(room, check.ids.length, check.vCount);
 
     entries(room).forEach(([id, p]) => emitTo(room, id, 'role-assigned', p.role));
     io.to(room.id).emit('game-started', { phase: 'night' });
@@ -1405,7 +1703,13 @@ io.on('connection', (socket) => {
   socket.on('set-avatar', (value) => {
     const c = ctx();
     if (!c) return;
-    c.me.avatar = clampInt(value, 1, AVATAR_COUNT, c.me.avatar || 1);
+    const wanted = clampInt(value, 1, AVATAR_COUNT, c.me.avatar || 1);
+    const owner = avatarOwner(c.room, wanted, c.pid);
+    if (owner) {
+      socket.emit('avatar-rejected', { avatar: c.me.avatar, message: `Bu avatarı ${owner[1].userName} seçti. Başka bir avatar seç.` });
+      return;
+    }
+    c.me.avatar = wanted;
     emitRoomInfo(c.room);
   });
 
@@ -1535,6 +1839,7 @@ io.on('connection', (socket) => {
       room.scoreBook = {};
       room.statsBook = {};
       io.to(room.id).emit('match-reset');
+      emitScoreSnapshot(room);
     }
     room.customRolesMap = {};
     room.trial = null;
@@ -1560,7 +1865,12 @@ io.on('connection', (socket) => {
       p.deathCause = null;
       p.deathRound = null;
       p.killedBy = null;
+      p.wasVampire = false;
+      p.swapBlockedRound = null;
     });
+    room.vampireLog = [];
+    room.swapPlan = null;
+    room.lastResult = null;
     if (!room.players[room.admin]) transferControl(room);
     io.to(room.id).emit('returned-to-lobby');
     if (room.moderator) emitTo(room, room.moderator, 'custom-roles-updated', {});
@@ -1637,4 +1947,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { server, io, rooms, sanitizeSettings, maxVampires, recommendedVampires };
+module.exports = { server, io, rooms, sanitizeSettings, maxVampires, recommendedVampires, createRoom, assignRoles };
